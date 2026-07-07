@@ -7,12 +7,11 @@ import { samples, tangents, normals, garageIdx, nearestRoad, surfaceHeight, grou
 import { sfx, skillPop, race, unlockAch, spawnBreakDebris } from './gameplay.js';
 import { showMsg, refreshSwatches, saveSettings, keys } from './ui.js';
 
-const GLB_URL = 'assets/e29.glb';
 const CAR_R = 0.95; // 车体半宽（胶囊碰撞半径）：碰撞边界 = 视觉护栏位置 - CAR_R
 
-// ---------- 车辆（真实 E29 模型） ----------
-// c = 对原厂银色纹理的着色系数（target/silver），sw = 车库色块显示色（采样自官图车漆）
-const PAINTS = [
+// ---------- 车型配置化（多车型同一驾驶/碰撞/相机/反射管线） ----------
+// c = 对原厂纹理的着色系数（target/silver），sw = 车库色块显示色（采样自官图车漆）
+const E29_PAINTS = [
   {name:'新月银', c:0xffffff, sw:0xc3c9d1},
   {name:'微星灰', c:0xc3d1d8, sw:0x97a6b2},
   {name:'星芒蓝', c:0xd3f6f9, sw:0xa3c3cd},
@@ -21,6 +20,55 @@ const PAINTS = [
   {name:'律动黄', c:0xffff54, sw:0xc6d845},
   {name:'星曜红', c:0xe62b39, sw:0xb2222f}
 ];
+// G6：2025 G6 车漆色板（同一着色系数管线；首色 = 原厂纹理本色，其余乘 tint）
+const G6_PAINTS = [
+  {name:'晶石银', c:0xffffff, sw:0xc9ccd2},
+  {name:'月光白', c:0xf3f4f6, sw:0xe6e8ec},
+  {name:'曜石黑', c:0x40454d, sw:0x2b2e33},
+  {name:'星际蓝', c:0x9fc6ef, sw:0x5f86bd},
+  {name:'远山青', c:0x74c7b8, sw:0x3f8f83},
+  {name:'落日橙', c:0xff8f4a, sw:0xd96a24},
+  {name:'星曜红', c:0xe62b39, sw:0xb2222f}
+];
+
+// 车型配置数组：id / name(中文展示名) / en(副标题) / glbUrl / 归一化车长 /
+//   车漆匹配(paintMatch) / 灯匹配(lampMatch) / 玻璃匹配(glassMatch) / 尾灯节点匹配(rearLampNode) / 车轮节点匹配(wheelNode) / 色板(PAINTS)。
+// E29 行为保持现网锁定：材质名前缀 Mat_E29_*、车长 5.0m、车轮节点 E29_Wheel123*。
+const VEHICLES = [
+  {
+    id: 'e29',
+    name: 'P7 · E29',
+    en: 'XPENG P7',
+    glbUrl: 'assets/e29.glb',
+    length: 5.0,
+    critical: true, // 首屏关键资源（现网默认车型）
+    paintMatch: (m) => m.name && m.name.startsWith('Mat_E29_Body'),
+    lampMatch: (m) => m.name === 'Mat_E29_Lamps',
+    glassMatch: (m) => m.name === 'Mat_E29_Glass',
+    rearLampNode: (o) => /Lamps_(Trunk|BackLens)/.test(o.name),
+    wheelNode: (o) => o.name && o.name.startsWith('E29_Wheel123'),
+    paints: E29_PAINTS
+  },
+  {
+    id: 'g6',
+    name: 'G6 · 2025',
+    en: 'XPENG G6',
+    glbUrl: 'assets/g6.glb',
+    length: 4.76, // 2025 G6 真实车长 ~4.755m
+    critical: false, // 懒加载：切到 G6 才载（40MB→1.75MB 优化后仍不进首屏关键）
+    // G6 节点/材质前缀 F30B_*：车漆 = Mat_F30B_Body / .001；玻璃 = Mat_F30B_Glass + Mat_Glass*；灯 = Mat_F30B_Lamps
+    paintMatch: (m) => m.name && m.name.startsWith('Mat_F30B_Body'),
+    lampMatch: (m) => m.name === 'Mat_F30B_Lamps',
+    glassMatch: (m) => m.name && (m.name.startsWith('Mat_F30B_Glass') || m.name.startsWith('Mat_Glass')),
+    rearLampNode: (o) => /Lamps_(Trunk|BackLens)/.test(o.name),
+    wheelNode: (o) => o.name && o.name.startsWith('F30B_Wheel132'),
+    paints: G6_PAINTS
+  }
+];
+function vehicleById(id) { return VEHICLES.find(v => v.id === id) || VEHICLES[0]; }
+// PAINTS 为“当前车型的色板”的 live binding：ui.js 直接 import 使用，切车型时随之更新。
+let PAINTS = VEHICLES[0].paints;
+let activeVehicle = VEHICLES[0];
 const car = new THREE.Group();
 scene.add(car);
 
@@ -134,16 +182,76 @@ const flakeNormalTex = (() => {
 })();
 const elLoadFill = document.getElementById('loadfill');
 const elLoadText = document.getElementById('loadtext');
-loader.load(GLB_URL, (gltf) => {
+
+// —— 尾灯材质（刹车/倒车灯驱动）：随车型切换重建
+const rearLampMats = [];
+let rearLampState = 0; // 0 常态 / 1 倒车提亮 / 2 刹车深红
+// 当前挂载的车模型（切车型时移除并释放）
+let curModel = null;
+let vehicleLoading = false;
+
+// 释放旧车模型的几何/材质/贴图，切车型不泄漏 GPU 资源。
+function disposeCurrentModel() {
+  // 断开车轮支点：车轮是从 model attach 到 car 下的 pivot，随 pivot 一起清
+  for (const p of spinPivots) { if (p.parent) p.parent.remove(p); }
+  for (const s of steerPivots) { if (s.parent) s.parent.remove(s); }
+  spinPivots.length = 0; steerPivots.length = 0;
+  paintMats.length = 0; glassMats.length = 0; rearLampMats.length = 0;
+  G.lampMats.length = 0;
+  rearLampState = 0;
+  glassSeeThru = false;
+  if (curModel) {
+    car.remove(curModel);
+    curModel.traverse((o) => {
+      if (o.isMesh) {
+        if (o.geometry) o.geometry.dispose();
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          if (!m) continue;
+          for (const k of ['map','normalMap','emissiveMap','roughnessMap','metalnessMap','aoMap']) {
+            if (m[k] && m[k] !== flakeNormalTex && m[k].dispose) m[k].dispose();
+          }
+          m.dispose();
+        }
+      }
+    });
+    curModel = null;
+  }
+  G.carReady = false;
+}
+
+// —— 通用车型加载：抽象自原 E29 专用 loader.load，按车型配置匹配车漆/灯/玻璃/车轮。
+//   E29 行为不变（config.length=5.0、Mat_E29_* 匹配规则与原逻辑逐条对齐）。
+export function loadVehicle(id, opts) {
+  opts = opts || {};
+  const cfg = vehicleById(id);
+  if (vehicleLoading) return;
+  // 已是当前车型且已就绪：直接回调，不重复加载
+  if (activeVehicle.id === cfg.id && G.carReady && curModel) { if (opts.onReady) opts.onReady(cfg); return; }
+  vehicleLoading = true;
+  activeVehicle = cfg;
+  PAINTS = cfg.paints;
+  G.vehicleId = cfg.id;
+  if (typeof G.skinIdx !== 'number' || G.skinIdx < 0 || G.skinIdx >= PAINTS.length) G.skinIdx = 0;
+  disposeCurrentModel();
+  if (elLoadText) elLoadText.textContent = '正在加载 ' + cfg.name + ' 车辆模型…';
+  if (elLoadFill) elLoadFill.style.width = '0%';
+  const btnRoam = document.getElementById('btnRoam');
+  const btnRace = document.getElementById('btnRace');
+  if (btnRoam) btnRoam.disabled = true;
+  if (btnRace) btnRace.disabled = true;
+
+  loader.load(cfg.glbUrl, (gltf) => {
   const model = gltf.scene;
+  curModel = model;
   // 处理期间把车组归零（单位变换），便于在局部空间精确计算；结束后 settleCarPose 恢复
   car.position.set(0, 0, 0);
   car.rotation.set(0, 0, 0);
   car.updateMatrixWorld(true);
-  // 归一化：车长 5.0m、居中
+  // 归一化：车长按车型配置、居中
   const box = new THREE.Box3().setFromObject(model);
   const size = box.getSize(new THREE.Vector3());
-  const scale = 5.0 / Math.max(size.x, size.z);
+  const scale = cfg.length / Math.max(size.x, size.z);
   model.scale.multiplyScalar(scale);
   const box2 = new THREE.Box3().setFromObject(model);
   const ctr = box2.getCenter(new THREE.Vector3());
@@ -163,8 +271,8 @@ loader.load(GLB_URL, (gltf) => {
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       for (const m of mats) {
         m.envMapIntensity = 1.15;
-        if (m.name && m.name.startsWith('Mat_E29_Body')) {
-          // 车身有两个材质（Mat_E29_Body 带纹理 + Mat_E29_Body.001 纯色），都要染色
+        if (cfg.paintMatch(m)) {
+          // 车身可能有多个材质（带纹理 + 纯色），都要染色
           paintMats.push(m);
           // 实时 CubeCamera 反射 + 保守 PBR：sunSprite 已删除、selective bloom 已隔离发光体、
           // CubeCamera 渲染时已隐藏高亮对象 → 反射输入干净，保留环境反射不失真
@@ -181,13 +289,13 @@ loader.load(GLB_URL, (gltf) => {
           m.needsUpdate = true;
           m.userData.origColor = m.color.clone();
         }
-        if (m.name === 'Mat_E29_Lamps') {
+        if (cfg.lampMatch(m)) {
           G.lampMats.push(m);
           m.userData.origEmissive = (m.emissive ? m.emissive.clone() : new THREE.Color(0));
           m.userData.origEI = m.emissiveIntensity !== undefined ? m.emissiveIntensity : 1;
           o.layers.enable(BLOOM_LAYER); // 车灯进 selective bloom
         }
-        if (m.name === 'Mat_E29_Glass') {
+        if (cfg.glassMatch(m)) {
           // 玻璃保留实时 CubeCamera 反射（污染源已清除：sunSprite 删除、发光体隐藏）
           m.envMapIntensity = 1.50;
           m.roughness = 0.05;
@@ -203,7 +311,7 @@ loader.load(GLB_URL, (gltf) => {
 
   // 车轮：挂转向/滚动支点（卡钳是独立节点，保持不转）
   const wheels = [];
-  model.traverse((o) => { if (o.name && o.name.startsWith('E29_Wheel123')) wheels.push(o); });
+  model.traverse((o) => { if (cfg.wheelNode(o)) wheels.push(o); });
   // 按"车轮最低点"贴地：车身包围盒含底盘附件会导致悬浮
   let wheelBottom = Infinity;
   const wb = new THREE.Box3();
@@ -232,7 +340,7 @@ loader.load(GLB_URL, (gltf) => {
   {
     const cloneMap = new Map();
     model.traverse((o) => {
-      if (o.isMesh && /Lamps_(Trunk|BackLens)/.test(o.name)) {
+      if (o.isMesh && cfg.rearLampNode(o)) {
         if (!cloneMap.has(o.material)) {
           const c = o.material.clone();
           c.userData = Object.assign({}, o.material.userData);
@@ -246,18 +354,24 @@ loader.load(GLB_URL, (gltf) => {
     });
   }
   G.carReady = true;
+  vehicleLoading = false;
   applySkin(false);
   applyTod(G.curTod);
   settleCarPose(); // 恢复处理期间被归零的车辆姿态
-  elLoadText.textContent = 'E29 已就绪 · 鼠标拖动欣赏';
-  elLoadFill.style.width = '100%';
-  document.getElementById('btnRoam').disabled = false;
-  document.getElementById('btnRace').disabled = false;
+  if (elLoadText) elLoadText.textContent = cfg.name + ' 已就绪 · 鼠标拖动欣赏';
+  if (elLoadFill) elLoadFill.style.width = '100%';
+  const _br = document.getElementById('btnRoam');
+  const _rc = document.getElementById('btnRace');
+  if (_br) _br.disabled = false;
+  if (_rc) _rc.disabled = false;
+  if (opts.onReady) opts.onReady(cfg);
 }, (ev) => {
-  if (ev.total) elLoadFill.style.width = Math.round(ev.loaded/ev.total*100) + '%';
+  if (ev.total && elLoadFill) elLoadFill.style.width = Math.round(ev.loaded/ev.total*100) + '%';
 }, (err) => {
-  elLoadText.textContent = '模型加载失败：' + err;
-});
+  vehicleLoading = false;
+  if (elLoadText) elLoadText.textContent = '模型加载失败：' + err;
+  });
+}
 
 // ---------- 涂装 ----------
 function applySkin(announce) {
@@ -683,9 +797,6 @@ export function addFlow(d) {
   state.flow = Math.max(0, Math.min(1, state.flow + d));
 }
 
-// —— 刹车/倒车灯：直接驱动模型自带的贯穿式尾灯材质（无传统倒车白灯）
-const rearLampMats = [];
-let rearLampState = 0; // 0 常态 / 1 倒车提亮 / 2 刹车深红
 // —— 车底假接触阴影（柔和椭圆，落地感）
 const carShadow = (() => {
   const cv = document.createElement('canvas');
@@ -731,4 +842,11 @@ export function coastVehicle(dt) {
   settleCarPose();
 }
 
-export { car, state, PAINTS, applySkin, setGlassSeeThru, settleCarPose, physics, updateChaseCamera, camPos, camDamp, camAng };
+// 当前激活车型 id（供 UI 高亮选中态）
+export function getActiveVehicleId() { return activeVehicle.id; }
+
+// 初始加载：默认 E29（与原现网行为一致，模块譄入时即开始加载首屏车型）。
+// G6 不在此预加载（critical=false），由车型选择器切到 G6 时才懒加载。
+loadVehicle('e29');
+
+export { car, state, PAINTS, applySkin, setGlassSeeThru, settleCarPose, physics, updateChaseCamera, camPos, camDamp, camAng, VEHICLES };

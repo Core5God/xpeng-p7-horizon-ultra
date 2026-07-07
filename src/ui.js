@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { G, camera, renderer, canvas, finalComposer, bloomComposer, selectiveBloomRender, bloomPass, photoPass, sun } from './core.js';import { PRESETS, samples, tangents, bSamples, NS, nearestRoad, applyTod, fallbackOcean } from './world.js';
-import { PAINTS, applySkin, state, settleCarPose, camPos, camDamp, camAng } from './vehicle.js';
+import { PAINTS, applySkin, state, settleCarPose, camPos, camDamp, camAng, VEHICLES, loadVehicle, getActiveVehicleId } from './vehicle.js';
 import { PRESETS as TODP } from './world.js';
 import { race, toggleRace, startRace, endRace, saveBestScore, ROUTES, selectRoute, getRecordsView, getShareStats, zones } from './gameplay.js';
 import { initAudio, startMusic, setMusic, startPlaylist, stopPlaylist, nextTrack, prevTrack, toggleShuffle, refreshPlaylistUI, setLofiGain, stopLofi, getCurrentTrack, plShuffle } from './audio.js';
@@ -28,7 +28,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) clear
 // ---------- 设置持久化 ----------
 let hintsOn = true, keytipsTimer = null;
 function saveSettings() {
-  try { localStorage.setItem('p7_set', JSON.stringify({skinIdx: G.skinIdx, curTod: G.curTod, hiQuality: G.hiQuality, muted: G.muted, musicOn: G.musicOn, musicMode: G.musicMode, hintsOn, routeId: race.routeIdx, charId: G.charId})); } catch(e) {}
+  try { localStorage.setItem('p7_set', JSON.stringify({skinIdx: G.skinIdx, curTod: G.curTod, hiQuality: G.hiQuality, muted: G.muted, musicOn: G.musicOn, musicMode: G.musicMode, hintsOn, routeId: race.routeIdx, charId: G.charId, vehicleId: G.vehicleId})); } catch(e) {}
 }
 function loadSettings() {
   try {
@@ -42,6 +42,19 @@ function loadSettings() {
     if (typeof s.hintsOn === 'boolean') hintsOn = s.hintsOn;
     if (typeof s.routeId === 'number') selectRoute(s.routeId);
     if (s.charId) G.charId = s.charId;
+    // 车型：若存档为非默认且有效，切换到该车型（初始已默认加载 E29）。
+    //   skinIdx 在切车型时会重置，故恢复完车型后再应用存档色号。
+    if (s.vehicleId && VEHICLES.some(v => v.id === s.vehicleId) && s.vehicleId !== getActiveVehicleId()) {
+      const savedSkin = (typeof s.skinIdx === 'number') ? s.skinIdx : 0;
+      loadVehicle(s.vehicleId, { onReady: (cfg) => {
+        buildRows();
+        if (savedSkin >= 0 && savedSkin < PAINTS.length) { G.skinIdx = savedSkin; applySkin(false); }
+        refreshSwatches();
+        refreshVehicleRow();
+        settleCarPose();
+      }});
+      G.vehicleId = s.vehicleId;
+    }
   } catch(e) {}
 }
 
@@ -97,6 +110,41 @@ function buildRouteRow() {
 }
 function refreshRouteRow() {
   document.querySelectorAll('#routeRow .opt').forEach((b, i) => b.classList.toggle('sel', i === race.routeIdx));
+}
+// —— 车型选择器（主页面/车库）：在 E29 / G6 间切换。
+//   切车型 = loadVehicle(id)（首次切到 G6 才懒加载），完成后重建车漆色块（每车型色板可不同）。
+function switchVehicle(id) {
+  if (getActiveVehicleId() === id) return;
+  G.skinIdx = 0; // 新车型默认首色（避免色板长度不同越界）
+  showMsg('正在切换车型…', 900, 26);
+  loadVehicle(id, { onReady: (cfg) => {
+    buildRows();          // 重建车漆色块（PAINTS 已指向新车型色板）
+    refreshSwatches();
+    settleCarPose();
+    showMsg(cfg.name + ' 已就绪', 1200, 30);
+  }});
+  refreshVehicleRow();
+  saveSettings();
+}
+function buildVehicleRow() {
+  for (const rowId of ['vehRowG', 'vehRowP']) {
+    const row = document.getElementById(rowId);
+    if (!row) continue;
+    row.innerHTML = '';
+    VEHICLES.forEach((v) => {
+      const b = document.createElement('button');
+      b.className = 'charcard';
+      b.dataset.veh = v.id;
+      b.innerHTML = '<b>' + v.name + '</b><i>' + v.en + '</i>';
+      b.addEventListener('click', () => switchVehicle(v.id));
+      row.appendChild(b);
+    });
+  }
+  refreshVehicleRow();
+}
+function refreshVehicleRow() {
+  const id = getActiveVehicleId();
+  document.querySelectorAll('[data-veh]').forEach((b) => b.classList.toggle('sel', b.dataset.veh === id));
 }
 function buildCharRow() {
   for (const rowId of ['charRowG', 'charRowP']) {
@@ -782,6 +830,7 @@ function drawMinimap() {
 // ---------- 模块初始化（由 main 在启动序列中调用，避免模块求值期副作用） ----------
 export function initUI() {
   loadSettings();
+  buildVehicleRow();
   buildRows();
   buildRouteRow();
   buildCharRow();

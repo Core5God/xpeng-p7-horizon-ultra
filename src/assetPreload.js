@@ -3,6 +3,9 @@ import { PERF } from './perfMode.js';
 // [PERF0] Boot Critical 只保留首屏必需：e29.glb + 最小地形/道路贴图。
 // 原本 31 项全塞首屏（含 character/iron/5 HDR/全套地形 PBR/trees+6 树贴图），Mac 冷启动被拖死。
 // 原则：页面先打开、车先出现、路先能开。其余资源进游戏后 lazy 预热。
+// [task-20260707-001] G6 车型（assets/g6.glb）故意不进 Boot Critical、也不进下方 LAZY 自动预热：
+//   只有用户在车型选择器切到 G6 时，vehicle.js:loadVehicle('g6') 才按需拉取（GLTFLoader fetch），
+//   避免首屏因 G6 变慢。E29 仍为首屏默认车型。
 const CRITICAL_ASSETS = [
   // 车辆（唯一必要 GLB）
   { url: 'assets/e29.glb', type: 'buffer' },

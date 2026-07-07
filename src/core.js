@@ -49,6 +49,7 @@ export const G = {
   _bloomStride: (PERF.tier === 'high') ? 1 : 3,
   weatherOn: true,      // 动态天空/天气循环
   skinIdx: 0,
+  vehicleId: 'e29',   // 当前驾驶车型（'e29' | 'g6'），由车型选择器切换
   curTod: 'sunset',
   shake: 0,
   water: null,
